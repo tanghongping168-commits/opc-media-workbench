@@ -1,0 +1,75 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { db } from "@/server/db";
+import { createAuth } from "@/server/auth";
+import { readWeiboPage } from "@/server/adapters/weibo";
+import { DomainError } from "@/server/errors";
+import { POST as add } from "@/app/api/posts/subscriptions/route";
+import { GET as feed } from "@/app/api/posts/route";
+import { GET as oldXFeed } from "@/app/api/x/posts/route";
+import { PATCH as settings } from "@/app/api/posts/subscriptions/[id]/route";
+import { POST as sync } from "@/app/api/posts/subscriptions/[id]/sync/route";
+import { POST as category } from "@/app/api/video-categories/manage/route";
+import { GET as media } from "@/app/api/posts/media/route";
+import { GET as avatar } from "@/app/api/posts/avatar/route";
+import { safeFetch } from "@/server/extraction/safe-fetch";
+import { streamMedia } from "@/server/media-stream";
+import type { XPublicPage } from "@/contracts/x";
+vi.mock("@/server/adapters/weibo", async original => ({ ...await original<typeof import("@/server/adapters/weibo")>(), readWeiboPage: vi.fn() }));
+vi.mock("@/server/media-stream", () => ({ streamMedia: vi.fn() }));
+vi.mock("@/server/extraction/safe-fetch", () => ({ safeFetch: vi.fn() }));
+let owner: string, cookie: string, other: string;
+const req = (path: string, method = "GET", body?: object, identity = cookie) => new Request("http://127.0.0.1:3000/api/" + path, { method, headers: { cookie: identity, origin: "http://127.0.0.1:3000", "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) });
+beforeAll(async () => {
+  if (!process.env.OPC_TEST_DATABASE) throw new Error("Isolated database required.");
+  for (const second of [false, true]) {
+    const response = await createAuth(true).api.signUpEmail({ body: { email: (second ? "posts-other" : "posts-owner") + "@example.test", password: "isolated-posts-password-123", name: "Post test" }, asResponse: true });
+    const identity = response.headers.getSetCookie().map(value => value.split(";")[0]).join("; ");
+    if (second) other = identity; else { owner = (await response.json()).user.id; cookie = identity; }
+  }
+});
+afterAll(async () => { await db.$disconnect(); });
+const page: XPublicPage = { profile: { handle: "2645036510", name: "测试账号", avatarUrl: null, url: "https://weibo.com/u/2645036510" }, coverage: "weibo_session", fetchedAt: new Date().toISOString(), history: { nextCursor: "2", pageCount: 1, stopReason: "batch_limit" }, posts: [{ postId: "888123", url: "https://weibo.com/2645036510/ABC", author: "测试账号", handle: "2645036510", avatarUrl: null, text: "集成测试内容", links: [], media: [{ id: "video1", kind: "video", url: "https://f.video.weibocdn.com/a.mp4", poster: null, width: 1920, height: 1080, alt: "视频", variants: [] }], publishedAt: new Date().toISOString(), truncated: false, pinned: false, kind: "original", quote: null }] };
+describe("Unified post subscriptions", () => {
+  it("keeps a pending channel when login is missing, then saves real normalized posts after connection", async () => {
+    vi.mocked(readWeiboPage).mockRejectedValue(new DomainError("WEIBO_LOGIN_REQUIRED", "请导入微博 Cookie", 409));
+    const pending = await add(req("posts/subscriptions", "POST", { url: page.profile.url, postKinds: ["original", "repost"] }));
+    expect(pending.status).toBe(200);
+    const created = await pending.json();
+    expect(created.loginRequired).toBe(true);
+    expect(await db.contentItem.count({ where: { ownerId: owner } })).toBe(0);
+    vi.mocked(readWeiboPage).mockResolvedValue(page);
+    expect((await sync(req(`posts/subscriptions/${created.sourceId}/sync`, "POST", {}))).status).toBe(200);
+    const result = await (await feed(req("posts"))).json();
+    expect(result.sources[0]).toMatchObject({ platform: "weibo", folder: "微博关注", historyPending: true, historyPages: 1 });
+    expect(result.sources[0].historyCursor).toBeUndefined();
+    expect(result.posts[0]).toMatchObject({ platform: "weibo", text: "集成测试内容" });
+    expect((await (await oldXFeed(req("x/posts"))).json()).posts).toHaveLength(0);
+    expect((await (await feed(req("posts", "GET", undefined, other))).json()).posts).toHaveLength(0);
+    expect((await settings(req(`posts/subscriptions/${created.sourceId}`, "PATCH", { days: 7 }, other))).status).toBe(404);
+    expect((await settings(req(`posts/subscriptions/${created.sourceId}`, "PATCH", { days: 7 }))).status).toBe(200);
+    const source = await db.source.findUniqueOrThrow({ where: { id: created.sourceId } });
+    expect(source.cursor).toMatchObject({ days: 7, historyCursor: null, historyPages: 0 });
+    const item = await db.contentItem.findFirstOrThrow({ where: { ownerId: owner } });
+    const storedPost = { ...page.posts[0], avatarUrl: "https://tvax1.sinaimg.cn/avatar.jpg" };
+    await db.contentItem.update({ where: { id: item.id }, data: { metrics: { post: storedPost } } });
+    vi.mocked(safeFetch).mockResolvedValue({ text: "", bytes: Buffer.from([255, 216, 255]), contentType: "image/jpeg", finalUrl: storedPost.avatarUrl });
+    const avatarPath = `posts/avatar?itemId=${item.id}`;
+    expect((await avatar(req(avatarPath))).status).toBe(200);
+    expect((await avatar(req(avatarPath, "GET", undefined, other))).status).toBe(404);
+    expect((await (await feed(req("posts"))).json()).posts[0].avatarUrl).toBe("/api/posts/avatar?itemId=" + item.id);
+    expect(safeFetch).toHaveBeenCalledWith(storedPost.avatarUrl, expect.objectContaining({ headers: expect.not.objectContaining({ Cookie: expect.anything() }) }));
+    vi.mocked(streamMedia).mockResolvedValue(new Response("video", { status: 206 }));
+    const path = `posts/media?itemId=${item.id}&mediaId=video1`;
+    const request = req(path); request.headers.set("range", "bytes=0-99");
+    expect((await media(request)).status).toBe(206);
+    expect(streamMedia).toHaveBeenCalledWith(["https://f.video.weibocdn.com/a.mp4"], "weibo", "bytes=0-99", expect.any(AbortSignal));
+    expect((await media(req(path, "GET", undefined, other))).status).toBe(404);
+    expect((await category(req("video-categories/manage", "POST", { action: "delete", name: "微博关注" }))).status).toBe(400);
+    expect((await category(req("video-categories/manage", "POST", { action: "delete", name: "微博关注", confirmed: true }))).status).toBe(200);
+    expect(await db.source.findUniqueOrThrow({ where: { id: source.id } })).toMatchObject({ folder: "未分类" });
+    expect(await db.contentItem.count({ where: { ownerId: owner } })).toBe(1);
+    vi.mocked(readWeiboPage).mockRejectedValue(new DomainError("WEIBO_LOGIN_REQUIRED", "Cookie 失效", 409));
+    expect((await sync(req(`posts/subscriptions/${source.id}/sync`, "POST", {}))).status).toBe(409);
+    expect(await db.contentItem.count({ where: { ownerId: owner } })).toBe(1);
+  });
+});

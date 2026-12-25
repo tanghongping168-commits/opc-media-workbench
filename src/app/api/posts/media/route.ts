@@ -1,0 +1,25 @@
+import { z } from "zod";
+import { endpoint } from "@/server/api";
+import { db } from "@/server/db";
+import { xPost } from "@/contracts/x";
+import { weiboMediaUrl } from "@/server/adapters/weibo";
+import { xMediaUrl } from "@/server/adapters/x";
+import { activeContentWhere } from "@/server/retention";
+import { streamMedia } from "@/server/media-stream";
+import { DomainError } from "@/server/errors";
+export const GET = endpoint(async (request, ownerId) => {
+  const params = new URL(request.url).searchParams;
+  const itemId = z.string().min(1).max(128).parse(params.get("itemId"));
+  const mediaId = z.string().min(1).max(128).parse(params.get("mediaId"));
+  const variant = z.coerce.number().int().min(0).max(30).parse(params.get("variant") || "0");
+  const item = await db.contentItem.findFirst({ where: { id: itemId, ownerId, platform: { in: ["x", "weibo"] }, type: "post", ...activeContentWhere() }, select: { metrics: true, platform: true } });
+  const stored = item?.metrics as { x?: unknown; post?: unknown } | null;
+  const parsed = xPost.safeParse(stored?.x || stored?.post);
+  if (!item || !parsed.success) throw new DomainError("NOT_FOUND", "帖子不存在。", 404);
+  const post = parsed.data;
+  const media = [...post.media, ...(post.quote?.media || [])].find(media => media.id === mediaId && media.kind !== "photo");
+  const url = media?.variants[variant]?.url || (variant === 0 && !media?.variants.length ? media?.url : null);
+  const validated = item.platform === "weibo" ? weiboMediaUrl(url, true) : xMediaUrl(url || null, true);
+  if (!validated) throw new DomainError("X_VIDEO_UNAVAILABLE", "没有这个视频画质，请刷新贴文重试。", 404);
+  return streamMedia([validated], item.platform, request.headers.get("range"), request.signal);
+});

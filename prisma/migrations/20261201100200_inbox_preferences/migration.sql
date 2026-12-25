@@ -1,0 +1,1 @@
+ALTER TABLE "Preference" ADD COLUMN "inboxConfig" JSONB NOT NULL DEFAULT '{}';
